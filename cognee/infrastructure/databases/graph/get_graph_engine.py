@@ -4,9 +4,10 @@ import inspect
 import os
 from numbers import Number
 
-from functools import lru_cache
+from cognee.infrastructure.databases.utils.closing_lru_cache import closing_lru_cache
 from cognee.shared.lru_cache import DATABASE_MAX_LRU_CACHE_SIZE
 
+from .kuzu.adapter import DEFAULT_KUZU_BUFFER_POOL_SIZE, DEFAULT_KUZU_MAX_DB_SIZE
 from .config import get_graph_context_config
 from .graph_db_interface import GraphDBInterface
 from .supported_databases import supported_databases
@@ -80,6 +81,10 @@ def create_graph_engine(
     graph_database_port="",
     graph_database_key="",
     graph_dataset_database_handler="",
+    graph_database_subprocess_enabled=False,
+    kuzu_num_threads=0,
+    kuzu_buffer_pool_size=DEFAULT_KUZU_BUFFER_POOL_SIZE,
+    kuzu_max_db_size=DEFAULT_KUZU_MAX_DB_SIZE,
 ):
     """
     Wrapper function to call create graph engine with caching.
@@ -96,6 +101,15 @@ def create_graph_engine(
     graph_database_port = normalized_optional_params["graph_database_port"]
     graph_database_key = normalized_optional_params["graph_database_key"]
     graph_dataset_database_handler = normalized_optional_params["graph_dataset_database_handler"]
+    # The Kuzu/subprocess params also went through ``_normalize_optional_*``;
+    # reassign so callers passing ``None`` see the function-default applied
+    # (otherwise ``None`` would flow into the cache key and the factory).
+    graph_database_subprocess_enabled = normalized_optional_params[
+        "graph_database_subprocess_enabled"
+    ]
+    kuzu_num_threads = normalized_optional_params["kuzu_num_threads"]
+    kuzu_buffer_pool_size = normalized_optional_params["kuzu_buffer_pool_size"]
+    kuzu_max_db_size = normalized_optional_params["kuzu_max_db_size"]
 
     # Check USE_UNIFIED_PROVIDER outside the cache so it's always re-read
     unified_provider = os.environ.get("USE_UNIFIED_PROVIDER", "")
@@ -118,10 +132,14 @@ def create_graph_engine(
         graph_database_port,
         graph_database_key,
         graph_dataset_database_handler,
+        graph_database_subprocess_enabled,
+        kuzu_num_threads,
+        kuzu_buffer_pool_size,
+        kuzu_max_db_size,
     )
 
 
-@lru_cache(maxsize=DATABASE_MAX_LRU_CACHE_SIZE)
+@closing_lru_cache(maxsize=DATABASE_MAX_LRU_CACHE_SIZE)
 def _create_graph_engine(
     graph_database_provider,
     graph_file_path,
@@ -133,6 +151,10 @@ def _create_graph_engine(
     graph_database_port="",
     graph_database_key="",
     graph_dataset_database_handler="",
+    graph_database_subprocess_enabled=False,
+    kuzu_num_threads=0,
+    kuzu_buffer_pool_size=DEFAULT_KUZU_BUFFER_POOL_SIZE,
+    kuzu_max_db_size=DEFAULT_KUZU_MAX_DB_SIZE,
 ):
     """
     Create a graph engine based on the specified provider type.
@@ -202,7 +224,68 @@ def _create_graph_engine(
 
         from .ladybug.adapter import LadybugAdapter
 
-        return LadybugAdapter(db_path=graph_file_path)
+        if graph_database_subprocess_enabled:
+            # Ladybug expects the parent directory of its db file to already
+            # exist. The local-mode adapter does this in
+            # ``_initialize_connection``; in subprocess mode we do the
+            # equivalent here before spinning up the worker.
+            db_parent = os.path.dirname(os.path.abspath(graph_file_path))
+            if db_parent:
+                os.makedirs(db_parent, exist_ok=True)
+
+            # Subprocess proxy still lives under ``kuzu/`` for now — it's
+            # internal infrastructure; renaming the module path would be
+            # pure churn. Class names stay ``RemoteKuzu*`` for the same
+            # reason: at runtime they wrap whatever ``ladybug`` exposes.
+            from .kuzu.subprocess.proxy import (
+                KuzuSubprocessSession,
+                RemoteKuzuConnection,
+                RemoteKuzuDatabase,
+                install_json_extension,
+            )
+
+            session = KuzuSubprocessSession.start()
+            try:
+                install_json_extension(session, kuzu_buffer_pool_size)
+                db = RemoteKuzuDatabase(
+                    session,
+                    db_path=graph_file_path,
+                    buffer_pool_size=kuzu_buffer_pool_size,
+                    max_num_threads=kuzu_num_threads,
+                    max_db_size=kuzu_max_db_size,
+                )
+                db.init_database()
+                conn = RemoteKuzuConnection(session, db)
+                # ``install_json_extension`` on the preceding line already
+                # installed the extension inside the worker; loading it onto
+                # the real connection should succeed. If it doesn't, fail
+                # loudly here rather than letting the first JSON-touching
+                # query blow up with a confusing error inside the worker.
+                conn.load_extension("JSON")
+
+                # Adapter construction must stay inside the guard: with the
+                # injected handles the ``__init__`` body runs schema
+                # bootstrap RPCs against the worker, which can raise. A
+                # raise outside this block would orphan the subprocess.
+                return LadybugAdapter(
+                    db_path=graph_file_path,
+                    kuzu_num_threads=kuzu_num_threads,
+                    kuzu_buffer_pool_size=kuzu_buffer_pool_size,
+                    kuzu_max_db_size=kuzu_max_db_size,
+                    database=db,
+                    connection=conn,
+                    session=session,
+                )
+            except Exception:
+                session.shutdown(timeout=2.0)
+                raise
+
+        return LadybugAdapter(
+            db_path=graph_file_path,
+            kuzu_num_threads=kuzu_num_threads,
+            kuzu_buffer_pool_size=kuzu_buffer_pool_size,
+            kuzu_max_db_size=kuzu_max_db_size,
+        )
 
     elif graph_database_provider in ("ladybug-remote", "kuzu-remote"):
         if not graph_database_url:
